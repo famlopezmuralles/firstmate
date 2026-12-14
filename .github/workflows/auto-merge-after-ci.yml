@@ -1,0 +1,108 @@
+name: Auto-merge after CI
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  merge-tested-pr:
+    if: >-
+      (github.event.workflow_run.event == 'pull_request' ||
+       github.event.workflow_run.event == 'pull_request_target') &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: write
+      statuses: read
+    steps:
+      - name: Merge only the tested PR head
+        env:
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_PAT || github.token }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: main
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -Eeuo pipefail
+
+          records=""
+          event_file="${GITHUB_EVENT_PATH:-}"
+          if [ -n "${event_file}" ] && [ -f "${event_file}" ]; then
+            records=$(jq -r -c \
+              '.workflow_run.pull_requests[]? |
+               select(.number != null and .head.sha != null) |
+               [.number, .head.sha] | @tsv' "${event_file}" || true)
+          fi
+
+          if [ -z "${records}" ]; then
+            records=$(gh api \
+              -H 'Accept: application/vnd.github+json' \
+              "/repos/${REPOSITORY}/commits/${RUN_SHA}/pulls" \
+              --jq '.[] | [.number, .head.sha] | @tsv')
+          fi
+
+          if [ -z "${records}" ]; then
+            owner=${REPOSITORY%%/*}
+            pulls=$(gh api \
+              --method GET \
+              -H 'Accept: application/vnd.github+json' \
+              -f state=open \
+              -f "head=${owner}:${RUN_BRANCH}" \
+              "/repos/${REPOSITORY}/pulls")
+            records=$(jq -r --arg sha "${RUN_SHA}" \
+              '.[] | select(.head.sha == $sha) | [.number, .head.sha] | @tsv' \
+              <<<"${pulls}")
+          fi
+
+          if [ -z "${records}" ]; then
+            echo "No pull request is associated with this workflow run."
+            exit 0
+          fi
+
+          while IFS=$'\t' read -r pr tested_sha; do
+            [ -n "${pr}" ] || continue
+            metadata=$(gh pr view "${pr}" --repo "${REPOSITORY}" \
+              --json state,isDraft,baseRefName,headRefOid,mergeable,title,statusCheckRollup)
+            state=$(jq -r '.state' <<<"${metadata}")
+            draft=$(jq -r '.isDraft' <<<"${metadata}")
+            base=$(jq -r '.baseRefName' <<<"${metadata}")
+            head=$(jq -r '.headRefOid' <<<"${metadata}")
+            mergeable=$(jq -r '.mergeable' <<<"${metadata}")
+            title=$(jq -r '.title' <<<"${metadata}")
+            bad_checks=$(jq -r '[.statusCheckRollup[]? |
+              select(
+                (.conclusion != null and (.conclusion | IN("SUCCESS", "NEUTRAL", "SKIPPED") | not)) or
+                (.status != null and .status != "COMPLETED") or
+                (.state != null and (.state | IN("SUCCESS", "EXPECTED") | not))
+              )] | length' <<<"${metadata}")
+
+            if [ "${state}" != "OPEN" ] || [ "${draft}" = "true" ] || [ "${base}" != "${DEFAULT_BRANCH}" ]; then
+              echo "Skipping PR #${pr}: state=${state}, draft=${draft}, base=${base}."
+              continue
+            fi
+            if [ "${head}" != "${tested_sha}" ]; then
+              echo "Skipping PR #${pr}: head moved after CI."
+              continue
+            fi
+            if [ "${mergeable}" = "CONFLICTING" ]; then
+              echo "Skipping PR #${pr}: merge conflict."
+              continue
+            fi
+            if [ "${bad_checks}" != "0" ]; then
+              echo "Skipping PR #${pr}: ${bad_checks} non-passing or pending check(s)."
+              continue
+            fi
+
+            gh pr merge "${pr}" --repo "${REPOSITORY}" \
+              --squash --delete-branch \
+              --match-head-commit "${tested_sha}" \
+              --subject "${title} (#${pr})"
+          done <<<"${records}"
